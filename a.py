@@ -11,7 +11,7 @@ import time
 
 # === ADJUSTABLE VARIABLES ===
 TARGET_SEEDS = 30
-WORDLIST_PATH = "words.txt"    # Exported from Kali WSL seclists (one word per line)
+WORDLIST_PATH = "eff_diceware_words.txt"  # 7,776 EFF Diceware passphrase words
 MISSED_WORDS_PATH = "missed_words.txt"  # Remembers rejected words to skip on future runs
 SEARCH_RADIUS = 3000
 COARSE_STEP = 512              # Ultra-fast pre-filter grid (144 checks instead of 576)
@@ -26,7 +26,8 @@ SPAWN_PATH_TOLERANCE = 2000
 
 SCREENSHOT_DIR = "screenshots"
 HEADED_BROWSER = True
-MAP_RENDER_WAIT_MS = 5000      # Extra wait after map container is visible so canvas finishes drawing
+FIRST_LOAD_WAIT_MS = 60000     # Wait on first seed so you can toggle Chunkbase icons
+MAP_RENDER_WAIT_MS = 20000      # Extra wait after map container is visible so canvas finishes drawing
 CHUNKBASE_MAP_SELECTOR = (
     r"#main > article > div > div > astro-island > div > "
     r"div.\@container.\[html\.theater-map_\&\]\:mx-\[calc\(-1_\*_var\(--box-gutter\)\)\]."
@@ -337,7 +338,7 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
         try:
             for i, result in enumerate(ranked_seeds, 1):
                 seed_text, seed = result[0], result[1]
-                url = f"https://chunkbase.com/apps/seed-map#seed={seed}"
+                url = f"https://chunkbase.com/apps/seed-map#seed={seed}&platform=bedrock_26_70&dimension=overworld&view=biomes.hillshade&x=-135&z=-56&zoom=0.45"
                 out_path = os.path.join(output_dir, f"{i:02d}_{safe_filename(seed_text)}.png")
 
                 try:
@@ -347,7 +348,11 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
                     map_el = page.locator(CHUNKBASE_MAP_SELECTOR).first
                     map_el.wait_for(state="visible", timeout=30000)
                     map_el.scroll_into_view_if_needed()
-                    page.wait_for_timeout(MAP_RENDER_WAIT_MS)
+                    if i == 1:
+                        print(f"       First load: waiting {FIRST_LOAD_WAIT_MS // 1000}s so you can click icons/features...")
+                        page.wait_for_timeout(FIRST_LOAD_WAIT_MS)
+                    else:
+                        page.wait_for_timeout(MAP_RENDER_WAIT_MS)
 
                     map_el.screenshot(path=out_path)
                     print(f"       Saved -> {out_path}")
@@ -498,7 +503,12 @@ def main():
     print(f"🏆 {status} ({len(ranked_seeds)} FOUND) SAVED TO SQL 🏆")
     print("="*80)
     
-    sql_filename = "top_50_seeds.sql"
+    wordlist_stem = safe_filename(os.path.splitext(os.path.basename(WORDLIST_PATH))[0])
+    sql_filename = f"seeds_{wordlist_stem}.sql"
+    suffix = 2
+    while os.path.exists(sql_filename):
+        sql_filename = f"seeds_{wordlist_stem}_{suffix}.sql"
+        suffix += 1
     with open(sql_filename, "w", encoding="utf-8") as f:
         f.write("CREATE TABLE IF NOT EXISTS best_seeds (\n")
         f.write("    rank INT,\n")
@@ -524,7 +534,7 @@ def main():
         f.write(");\n\n")
 
         for i, (seed_text, seed, total_villages, unique_count, min_dist, plus_points, sz, has_mansion, spawn_in_between) in enumerate(ranked_seeds, 1):
-            url = f"https://chunkbase.com/apps/seed-map#seed={seed}"
+            url = f"https://chunkbase.com/apps/seed-map#seed={seed}&platform=bedrock_26_70&dimension=overworld&view=biomes.hillshade&x=-135&z=-56&zoom=0.45"
             escaped_text = seed_text.replace("'", "''")
             
             print(f"#{i:02d} {seed_text:<20} | d: {int(min_dist):<4} | v: {total_villages:<2} | {url}")
