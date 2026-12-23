@@ -11,7 +11,7 @@ import time
 
 # === ADJUSTABLE VARIABLES ===
 TARGET_SEEDS = 30
-WORDLIST_PATH = "eff_diceware_words.txt"  # 7,776 EFF Diceware passphrase words
+WORDLIST_PATH = "english_alpha_words.txt"  # 370,105 English dictionary words
 MISSED_WORDS_PATH = "missed_words.txt"  # Remembers rejected words to skip on future runs
 SEARCH_RADIUS = 3000
 COARSE_STEP = 512              # Ultra-fast pre-filter grid (144 checks instead of 576)
