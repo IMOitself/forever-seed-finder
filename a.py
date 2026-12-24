@@ -1,4 +1,3 @@
-import cubiomespi as cb
 import ctypes
 import math
 import multiprocessing as mp
@@ -8,26 +7,49 @@ import re
 import signal
 import sys
 import time
+import zlib
+import struct
 
 # === ADJUSTABLE VARIABLES ===
+HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET_SEEDS = 30
-WORDLIST_PATH = "english_alpha_words.txt"  # 370,105 English dictionary words
-MISSED_WORDS_PATH = "missed_words.txt"  # Remembers rejected words to skip on future runs
-SEARCH_RADIUS = 3000
-COARSE_STEP = 512              # Ultra-fast pre-filter grid (144 checks instead of 576)
-FAST_STEP = 256                # Fast scan resolution (runs only on seeds that pass COARSE_STEP)
-GRID_STEP = 128                # Deep scan resolution (Used only for winning seeds)
+WORDLIST_PATH = os.path.join(HERE, "japanese_romaji_words.txt")
+# Separate from the old script's file. DELETE IT after changing any scoring setting.
+MISSED_WORDS_PATH = os.path.join(HERE, "missed_words_climate.txt")
+LIB_PATH = os.path.join(HERE, "seedcore.dll" if os.name == "nt" else "seedcore.so")
+PLATFORM = "bedrock"                 # "bedrock" or "java" (only changes village/mansion positions)
 
-MIN_UNIQUE_VILLAGE_BIOMES = 1
+# Search rectangle: four level-4 maps around spawn
+MIN_XZ, MAX_XZ = -2112, 1983
+STEP = 64                            # 64 x 64 samples
+COARSE_STEP = 256                    # quick reject pass
+
+# Climate size and closeness (blocks)
+MIN_PATCH_AREA = 600 * 600           # one connected cold patch AND one hot patch must be this big
+IDEAL_PATCH_AREA = 1200 * 1200       # full size points at this area
+INSIDE_DIST = 96                     # spawn counts as "inside" a zone within this distance
+NEAR_DIST = 800                      # inside one zone: the other must be this close
+BETWEEN_DIST = 1200                  # between: both zones must be this close
+BETWEEN_MIN_ANGLE = 100              # between: degrees separating the two directions from spawn
+
 MIN_TOTAL_VILLAGES = 2
+MIN_SCORE = 105                      # max possible is 116; lower = more, weaker seeds
 
-MAX_DESERT_SNOW_DISTANCE = 1250
-SPAWN_PATH_TOLERANCE = 2000
+# Temperature / humidity bounds (vanilla values x10000)
+T_SNOW_MAX = -4500                   # T0
+T_COOL_MAX = -1500                   # T1
+T_TEMPERATE_MAX = 2000               # T2
+T_WARM_MAX = 5500                    # T3, above this is T4
+H_TAIGA_MIN = 1000                   # cool + humidity H3/H4 = taiga
+H_SAVANNA_MAX = -1000                # warm + humidity H0/H1 = savanna
+C_LAND_MIN = -1900                   # continentalness: coast and inland only
 
-SCREENSHOT_DIR = "screenshots"
+TEMP_MAP_DIR = os.path.join(HERE, "temperature_maps")
+SCREENSHOT_DIR = os.path.join(HERE, "screenshots")
 HEADED_BROWSER = True
 FIRST_LOAD_WAIT_MS = 60000     # Wait on first seed so you can toggle Chunkbase icons
-MAP_RENDER_WAIT_MS = 20000      # Extra wait after map container is visible so canvas finishes drawing
+MAP_RENDER_WAIT_MS = 20000     # Extra wait after map container is visible so canvas finishes drawing
+CHUNKBASE_PLATFORM = "bedrock_26_70"
 CHUNKBASE_MAP_SELECTOR = (
     r"#main > article > div > div > astro-island > div > "
     r"div.\@container.\[html\.theater-map_\&\]\:mx-\[calc\(-1_\*_var\(--box-gutter\)\)\]."
@@ -35,54 +57,202 @@ CHUNKBASE_MAP_SELECTOR = (
     r"\[\@media_all_and_\(max-width\:500px\)\]\:\[html\.theater-map_\&\]\:mx-\[-16px\]."
     r"\[\@media_all_and_\(max-width\:500px\)\]\:\[html\.theater-map_\&\]\:w-\[calc\(100\%_\+_32px\)\]"
 )
+SHOW_EVERY_WORD_LINE = False   # False = MISS/FAR update in place; NEAR & MATCH stay on screen
 
+# === CONSTANTS ===
+SNOW, TAIGA, PLAINS, SAVANNA, DESERT, WATER = range(6)
+ZONE_NAMES = ("snow", "taiga", "plains", "savanna", "desert")
+COLD, HOT = (SNOW, TAIGA), (SAVANNA, DESERT)
+
+N = (MAX_XZ - MIN_XZ + 1) // STEP
+COARSE_N = (MAX_XZ - MIN_XZ + 1) // COARSE_STEP
+ORIGIN = MIN_XZ + STEP // 2
+CENTRES = tuple((ORIGIN + (i % N) * STEP, ORIGIN + (i // N) * STEP) for i in range(N * N))
+DISTS = tuple(math.hypot(x, z) for x, z in CENTRES)
+
+# name: (biome id, points). A biome needs RARE_MIN_CELLS samples to count.
+RARE_BIOMES = {
+    "mushroom": (14, 8), "pale_garden": (186, 6), "cherry": (185, 4), "dappled": (188, 4),
+    "dark_forest": (29, 3), "jagged_peaks": (180, 3), "frozen_peaks": (181, 3),
+}
+RARE_MIN_CELLS = 2
+
+# village biome id -> (village style, climate group)
 VILLAGE_BIOMES = {
-    "Plains": {1, 177}, 
-    "Desert": {2},      
-    "Taiga": {5},       
-    "Snowy": {12},      
-    "Savanna": {35}     
+    1: ("plains", "middle"), 129: ("plains", "middle"), 177: ("plains", "middle"),
+    2: ("desert", "hot"), 35: ("savanna", "hot"),
+    5: ("taiga", "cold"), 12: ("snowy", "cold"), 30: ("snowy", "cold"),
 }
 
-AREA_PER_POINT = GRID_STEP ** 2
+_LIB = _GEN = _GRID = _COARSE = _STRUCT = None
 
-# Precomputed constants & bound C function (avoids ctypes wrapper allocations per lookup)
-_MC_VERSION = int(cb.MCVersion.MC_1_20)
-_OVERWORLD_DIM = int(cb.Dimension.DIM_OVERWORLD)
-_GET_BIOME_AT = cb.lib.INTERFACE_getBiomeAt
-_GET_BIOME_AT.restype = ctypes.c_int
-_GET_BIOME_AT.argtypes = [
-    ctypes.c_int,
-    ctypes.c_uint64,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-]
 
-_COARSE_COORDS = tuple(
-    (x, z)
-    for x in range(-SEARCH_RADIUS, SEARCH_RADIUS, COARSE_STEP)
-    for z in range(-SEARCH_RADIUS, SEARCH_RADIUS, COARSE_STEP)
-)
-_FAST_COORDS = tuple(
-    (x, z)
-    for x in range(-SEARCH_RADIUS, SEARCH_RADIUS, FAST_STEP)
-    for z in range(-SEARCH_RADIUS, SEARCH_RADIUS, FAST_STEP)
-)
-_DEEP_COORDS = tuple(
-    (x, z)
-    for x in range(-SEARCH_RADIUS, SEARCH_RADIUS, GRID_STEP)
-    for z in range(-SEARCH_RADIUS, SEARCH_RADIUS, GRID_STEP)
-)
-_MAX_DIST_SQ = MAX_DESERT_SNOW_DISTANCE ** 2
-_COARSE_MAX_DIST_SQ = (MAX_DESERT_SNOW_DISTANCE + COARSE_STEP) ** 2
+def load_engine():
+    """Load the C library once per process."""
+    global _LIB, _GEN, _GRID, _COARSE, _STRUCT
+    if not os.path.exists(LIB_PATH):
+        raise FileNotFoundError(f"'{LIB_PATH}' not found. Keep it in the same folder as a.py.")
+    lib = ctypes.CDLL(LIB_PATH)
+    lib.sc_new.restype = ctypes.c_void_p
+    lib.sc_seed.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.sc_grid.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 5 + [ctypes.POINTER(ctypes.c_int32)]
+    lib.sc_structures.restype = ctypes.c_int
+    lib.sc_structures.argtypes = ([ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_int] * 6
+                                  + [ctypes.POINTER(ctypes.c_int32), ctypes.c_int])
+    _LIB = lib
+    _GEN = lib.sc_new()
+    _GRID = (ctypes.c_int32 * (4 * N * N))()
+    _COARSE = (ctypes.c_int32 * (4 * COARSE_N * COARSE_N))()
+    _STRUCT = (ctypes.c_int32 * 600)()
+
+
+def classify(t, h):
+    if t < T_SNOW_MAX:
+        return SNOW
+    if t < T_COOL_MAX:
+        return TAIGA if h >= H_TAIGA_MIN else PLAINS
+    if t < T_TEMPERATE_MAX:
+        return PLAINS
+    if t < T_WARM_MAX:
+        return SAVANNA if h < H_SAVANNA_MAX else PLAINS
+    return DESERT
+
+
+def patches(zones, wanted):
+    """Connected areas (4-neighbour) of the wanted zones, at least MIN_PATCH_AREA big."""
+    todo = {i for i, z in enumerate(zones) if z in wanted}
+    min_cells = MIN_PATCH_AREA // (STEP * STEP)
+    found = []
+    while todo:
+        start = todo.pop()
+        stack, cells = [start], [start]
+        while stack:
+            i = stack.pop()
+            col = i % N
+            for j in (i - N, i + N, i - 1 if col else -1, i + 1 if col < N - 1 else -1):
+                if j in todo:
+                    todo.remove(j)
+                    stack.append(j)
+                    cells.append(j)
+        if len(cells) >= min_cells:
+            found.append(cells)
+    return found
+
+
+def side_info(found):
+    """(distance from spawn to nearest big patch, that point, largest patch area)"""
+    nearest = min((i for p in found for i in p), key=DISTS.__getitem__)
+    return DISTS[nearest], CENTRES[nearest], max(len(p) for p in found) * STEP * STEP
+
+
+def angle_between(a, b):
+    dot = a[0] * b[0] + a[1] * b[1]
+    size = math.hypot(*a) * math.hypot(*b)
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot / size)))) if size else 0.0
+
+
+def clamp01(v):
+    return max(0.0, min(1.0, v))
+
+
+def spawn_layout(d_cold, p_cold, d_hot, p_hot):
+    """Returns (layout name or None, angle)."""
+    if d_hot <= INSIDE_DIST and d_cold <= NEAR_DIST:
+        return "in_hot_near_cold", 0.0
+    if d_cold <= INSIDE_DIST and d_hot <= NEAR_DIST:
+        return "in_cold_near_hot", 0.0
+    angle = angle_between(p_cold, p_hot)
+    if (INSIDE_DIST < d_cold <= BETWEEN_DIST and INSIDE_DIST < d_hot <= BETWEEN_DIST
+            and angle >= BETWEEN_MIN_ANGLE):
+        return "between", angle
+    return None, angle
+
+
+def check_seed(item):
+    seed_text, seed = item
+    if _LIB is None:
+        load_engine()
+    _LIB.sc_seed(_GEN, seed)
+
+    # PHASE 0: coarse climate only. Any cold land and any hot land at all?
+    _LIB.sc_grid(_GEN, MIN_XZ + COARSE_STEP // 2, MIN_XZ + COARSE_STEP // 2,
+                 COARSE_STEP, COARSE_N, 0, _COARSE)
+    raw = _COARSE[:]
+    seen = {classify(raw[i], raw[i + 1]) for i in range(0, len(raw), 4) if raw[i + 2] >= C_LAND_MIN}
+    has_cold = not seen.isdisjoint(COLD)
+    has_hot = not seen.isdisjoint(HOT)
+    if not (has_cold and has_hot):
+        reason = "no cold/hot" if not (has_cold or has_hot) else ("no hot" if has_cold else "no cold")
+        return ("MISS", seed_text, seed, reason)
+
+    # PHASE 1: full map, patch sizes and spawn layout
+    _LIB.sc_grid(_GEN, ORIGIN, ORIGIN, STEP, N, 1, _GRID)
+    raw = _GRID[:]
+    temps, hums, conts, biomes = raw[0::4], raw[1::4], raw[2::4], raw[3::4]
+    zones = [classify(t, h) if c >= C_LAND_MIN else WATER for t, h, c in zip(temps, hums, conts)]
+
+    mid = N // 2
+    around_spawn = [zones[r * N + c] for r in range(mid - 4, mid + 4) for c in range(mid - 4, mid + 4)]
+    if around_spawn.count(WATER) > len(around_spawn) // 2:
+        return ("FAR", seed_text, seed, "ocean spawn")
+
+    cold_patches, hot_patches = patches(zones, COLD), patches(zones, HOT)
+    if not cold_patches or not hot_patches:
+        return ("FAR", seed_text, seed, "patch too small")
+    d_cold, p_cold, a_cold = side_info(cold_patches)
+    d_hot, p_hot, a_hot = side_info(hot_patches)
+    layout, angle = spawn_layout(d_cold, p_cold, d_hot, p_hot)
+    if layout is None:
+        return ("FAR", seed_text, seed, f"cold {int(d_cold)} hot {int(d_hot)}")
+
+    # PHASE 2: villages
+    bedrock = 1 if PLATFORM == "bedrock" else 0
+    count = _LIB.sc_structures(_GEN, seed, 0, bedrock, MIN_XZ, MIN_XZ, MAX_XZ, MAX_XZ, _STRUCT, 200)
+    groups = {"cold": 0, "middle": 0, "hot": 0}
+    styles = set()
+    for k in range(count):
+        info = VILLAGE_BIOMES.get(_STRUCT[3 * k + 2])
+        if info:
+            styles.add(info[0])
+            groups[info[1]] += 1
+    total = sum(groups.values())
+    if total < MIN_TOTAL_VILLAGES:
+        return ("NEAR", seed_text, seed, f"villages {total}")
+
+    # === SCORE ===
+    closeness = clamp01((2600 - (d_cold + d_hot)) / 2000)
+    layout_pts = 20 + 20 * closeness                                      # max 40
+    if layout == "between":
+        layout_pts *= 0.7 + 0.3 * clamp01((angle - BETWEEN_MIN_ANGLE) / 60)
+    size_pts = 10 * min(1, a_cold / IDEAL_PATCH_AREA) + 10 * min(1, a_hot / IDEAL_PATCH_AREA)  # max 20
+    village_pts = (5 * sum(1 for v in groups.values() if v)               # max 15
+                   + 1.5 * len(styles)                                    # max 7.5
+                   + 0.25 * min(total, 10))                               # max 2.5
+    rare = [name for name, (bid, _) in RARE_BIOMES.items() if biomes.count(bid) >= RARE_MIN_CELLS]
+    rare_pts = sum(RARE_BIOMES[name][1] for name in rare)                 # max 31
+    score = round(layout_pts + size_pts + village_pts + rare_pts, 1)
+    if score < MIN_SCORE:
+        return ("NEAR", seed_text, seed, f"score {score}")
+
+    mansion = _LIB.sc_structures(_GEN, seed, 1, bedrock, MIN_XZ, MIN_XZ, MAX_XZ, MAX_XZ, _STRUCT, 1) > 0
+    result = {
+        "seed_text": seed_text, "seed": seed, "score": score, "layout": layout,
+        "dist_cold": int(d_cold), "dist_hot": int(d_hot), "cold_area": a_cold, "hot_area": a_hot,
+        "villages": total, "villages_cold": groups["cold"], "villages_middle": groups["middle"],
+        "villages_hot": groups["hot"], "village_types": ",".join(sorted(styles)),
+        "rare_biomes": ",".join(rare), "has_mansion": mansion,
+    }
+    for z, name in enumerate(ZONE_NAMES):
+        result[f"{name}_area"] = zones.count(z) * STEP * STEP
+    return ("MATCH", result)
+
 
 def load_missed_words(path=MISSED_WORDS_PATH):
     if not os.path.exists(path):
         return set()
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return {line.strip() for line in f if line.strip()}
+
 
 def java_string_hashcode(s):
     """Replicates Java's String.hashCode() used by Minecraft for text seeds."""
@@ -93,222 +263,35 @@ def java_string_hashcode(s):
         h -= 0x100000000
     return h
 
+
 def load_wordlist(path=WORDLIST_PATH):
     if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"Wordlist '{path}' not found. Export one from Kali WSL or place a words.txt next to a.py."
-        )
+        raise FileNotFoundError(f"Wordlist '{path}' not found. Keep it in the same folder as a.py.")
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         words = [line.strip() for line in f if line.strip()]
     random.shuffle(words)
     return words
 
+
 def safe_filename(text):
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", text)[:60] or "seed"
+
 
 def make_progress_bar(ratio, width=10):
     ratio = max(0.0, min(1.0, ratio))
     filled = int(round(ratio * width))
     return f"[{'#' * filled}{'-' * (width - filled)}] {int(ratio * 100):3d}%"
 
-SHOW_EVERY_WORD_LINE = False   # False = MISS/FAR update in place; NEAR & MATCH always stay on screen
-
-def get_distance(p1, p2):
-    return math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
-
-def check_seed(item):
-    seed_text, seed = item
-    useed = seed & 0xFFFFFFFFFFFFFFFF
-    get_biome = _GET_BIOME_AT
-    ver = _MC_VERSION
-    dim = _OVERWORLD_DIM
-
-    # ==========================================
-    # PHASE 0: COARSE PRE-FILTER (Step 512)
-    # ==========================================
-    desert_c = []
-    snowy_c = []
-    for x, z in _COARSE_COORDS:
-        b_id = get_biome(ver, useed, dim, x, 64, z)
-        if b_id == 2:
-            desert_c.append((x, z))
-        elif b_id == 12:
-            snowy_c.append((x, z))
-
-    if not desert_c or not snowy_c:
-        if not desert_c and not snowy_c:
-            reason = "no desert/snow"
-        elif not desert_c:
-            reason = "no desert"
-        else:
-            reason = "no snow"
-        return ("MISS", seed_text, seed, reason, None, 0, 0)
-
-    min_d2_c = 10**18
-    for dx0, dz0 in desert_c:
-        for sx0, sz0 in snowy_c:
-            dx = dx0 - sx0
-            dz = dz0 - sz0
-            d2 = dx * dx + dz * dz
-            if d2 < min_d2_c:
-                min_d2_c = d2
-
-    if min_d2_c > _COARSE_MAX_DIST_SQ:
-        return ("FAR", seed_text, seed, "dist", math.sqrt(min_d2_c), 0, 0)
-
-    # ==========================================
-    # PHASE 1: FAST ELIMINATION (Step 256)
-    # ==========================================
-    desert_points_fast = []
-    snowy_points_fast = []
-    for x, z in _FAST_COORDS:
-        b_id = get_biome(ver, useed, dim, x, 64, z)
-        if b_id == 2:
-            desert_points_fast.append((x, z))
-        elif b_id == 12:
-            snowy_points_fast.append((x, z))
-
-    if not desert_points_fast or not snowy_points_fast:
-        if not desert_points_fast and not snowy_points_fast:
-            reason = "no desert/snow"
-        elif not desert_points_fast:
-            reason = "no desert"
-        else:
-            reason = "no snow"
-        return ("MISS", seed_text, seed, reason, None, 0, 0)
-
-    min_dist_sq = 10**18
-    best_d = None
-    best_s = None
-    for d in desert_points_fast:
-        dx0, dz0 = d
-        for s in snowy_points_fast:
-            dx = dx0 - s[0]
-            dz = dz0 - s[1]
-            d2 = dx * dx + dz * dz
-            if d2 < min_dist_sq:
-                min_dist_sq = d2
-                best_d = d
-                best_s = s
-
-    if min_dist_sq > _MAX_DIST_SQ or best_d is None:
-        return ("FAR", seed_text, seed, "dist", math.sqrt(min_dist_sq), 0, 0)
-
-    min_dist = math.sqrt(min_dist_sq)
-    g = cb.Generator(cb.MCVersion.MC_1_20, seed, cb.Dimension.DIM_OVERWORLD)
-
-    # ==========================================
-    # PHASE 2: TARGETED VILLAGE SEARCH
-    # ==========================================
-    spawn_in_between = False
-    if get_distance(best_d, (0,0)) + get_distance((0,0), best_s) <= min_dist + SPAWN_PATH_TOLERANCE:
-        spawn_in_between = True
-
-    found_types = set()
-    total_villages = 0
-    
-    midpoint = ((best_d[0] + best_s[0]) / 2, (best_d[1] + best_s[1]) / 2)
-    village_search_radius = (min_dist / 2) + 100 
-    
-    # Calculate only the specific regions that overlap our Desert-to-Snow path
-    min_rx = int((midpoint[0] - village_search_radius) // 512) - 1
-    max_rx = int((midpoint[0] + village_search_radius) // 512) + 1
-    min_rz = int((midpoint[1] - village_search_radius) // 512) - 1
-    max_rz = int((midpoint[1] + village_search_radius) // 512) + 1
-    
-    for rx in range(min_rx, max_rx + 1):
-        for rz in range(min_rz, max_rz + 1):
-            pos = cb.get_structure_pos(cb.Structure.Village, g, rx, rz)
-            if pos:
-                x, z = pos
-                if get_distance((x, z), midpoint) <= village_search_radius:
-                    if cb.is_viable_structure_pos(cb.Structure.Village, g, x, z):
-                        total_villages += 1
-                        biome_id = int(cb.get_biome_at(g, x, 64, z))
-                        for v_type, valid_ids in VILLAGE_BIOMES.items():
-                            if biome_id in valid_ids:
-                                found_types.add(v_type)
-                                break
-                                
-    if len(found_types) < MIN_UNIQUE_VILLAGE_BIOMES or total_villages < MIN_TOTAL_VILLAGES:
-        return ("NEAR", seed_text, seed, "villages", min_dist, total_villages, len(found_types))
-
-    # ==========================================
-    # PHASE 3: DEEP SCAN (Only runs on winners)
-    # ==========================================
-    # At this point, the seed is virtually guaranteed to be a winner. 
-    # NOW we spend the CPU time to accurately measure the biomes.
-    counts = {
-        "savanna": 0, "plains": 0, "taiga": 0, 
-        "mushroom": 0, "old_growth": 0, "stony_peaks": 0, "pale_garden": 0
-    }
-    
-    exact_desert_pts = 0
-    exact_snow_pts = 0
-    swamp_points = 0
-    
-    for x, z in _DEEP_COORDS:
-        b_id = get_biome(ver, useed, dim, x, 64, z)
-        if b_id == 2: exact_desert_pts += 1
-        elif b_id == 12: exact_snow_pts += 1
-        elif b_id in {6, 71}: swamp_points += 1
-        elif b_id in {35, 36}: counts["savanna"] += 1
-        elif b_id in {1, 177}: counts["plains"] += 1
-        elif b_id in {5, 133}: counts["taiga"] += 1
-        elif b_id in {14, 15}: counts["mushroom"] += 1
-        elif b_id in {32, 33}: counts["old_growth"] += 1
-        elif b_id == 76: counts["stony_peaks"] += 1
-        elif b_id == 999: counts["pale_garden"] += 1
-
-    # Mansion Search (Full map)
-    has_mansion = False
-    region_range = (SEARCH_RADIUS // 512) + 1
-    for rx in range(-region_range, region_range + 1):
-        for rz in range(-region_range, region_range + 1):
-            pos = cb.get_structure_pos(cb.Structure.Mansion, g, rx, rz)
-            if pos:
-                x, z = pos
-                if abs(x) <= SEARCH_RADIUS and abs(z) <= SEARCH_RADIUS:
-                    if cb.is_viable_structure_pos(cb.Structure.Mansion, g, x, z):
-                        has_mansion = True
-                        break
-        if has_mansion: break
-
-    # Compile Final Data
-    sizes = {
-        "desert": exact_desert_pts * AREA_PER_POINT,
-        "snow": exact_snow_pts * AREA_PER_POINT,
-        "swamp": swamp_points * AREA_PER_POINT,
-        "savanna": counts["savanna"] * AREA_PER_POINT,
-        "plains": counts["plains"] * AREA_PER_POINT,
-        "taiga": counts["taiga"] * AREA_PER_POINT,
-        "mushroom": counts["mushroom"] * AREA_PER_POINT,
-        "old_growth": counts["old_growth"] * AREA_PER_POINT,
-        "stony_peaks": counts["stony_peaks"] * AREA_PER_POINT,
-        "pale_garden": counts["pale_garden"] * AREA_PER_POINT
-    }
-    
-    plus_points = sum([
-        1 if has_mansion else 0,
-        1 if counts["mushroom"] > 0 else 0,
-        1 if counts["old_growth"] > 0 else 0,
-        1 if counts["stony_peaks"] > 0 else 0,
-        1 if counts["pale_garden"] > 0 else 0
-    ])
-    
-    if spawn_in_between:
-        plus_points += 5
-
-    return ("MATCH", (seed_text, seed, total_villages, len(found_types), min_dist, plus_points, sizes, has_mansion, spawn_in_between))
 
 def init_worker():
     """Ignore SIGINT in workers (so main handles Ctrl+C cleanly) and lower CPU priority."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     if os.name == "nt":
         try:
-            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            ctypes.windll.kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000)  # below normal
         except Exception:
             pass
     else:
@@ -316,15 +299,20 @@ def init_worker():
             os.nice(10)
         except Exception:
             pass
+    load_engine()
+
+
+def chunkbase_url(seed):
+    return (f"https://chunkbase.com/apps/seed-map#seed={seed}&platform={CHUNKBASE_PLATFORM}"
+            "&dimension=overworld&view=biomes.hillshade&x=-64&z=-64&zoom=0.45")
+
 
 def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        print(
-            "\n[!] Playwright is not installed. Skipping screenshots.\n"
-            "    Install it with: pip install playwright && playwright install chromium"
-        )
+        print("\n[!] Playwright is not installed. Skipping screenshots.\n"
+              "    Install it with: pip install playwright && playwright install chromium")
         return
 
     os.makedirs(output_dir, exist_ok=True)
@@ -332,19 +320,15 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not HEADED_BROWSER)
-        context = browser.new_context(viewport={"width": 1440, "height": 900})
-        page = context.new_page()
-
+        page = browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
         try:
             for i, result in enumerate(ranked_seeds, 1):
-                seed_text, seed = result[0], result[1]
-                url = f"https://chunkbase.com/apps/seed-map#seed={seed}&platform=bedrock_26_70&dimension=overworld&view=biomes.hillshade&x=-135&z=-56&zoom=0.45"
+                seed_text, seed = result["seed_text"], result["seed"]
+                url = chunkbase_url(seed)
                 out_path = os.path.join(output_dir, f"{i:02d}_{safe_filename(seed_text)}.png")
-
                 try:
                     print(f"  [{i:02d}/{len(ranked_seeds)}] {seed_text} ({seed}) -> {url}")
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
-
                     map_el = page.locator(CHUNKBASE_MAP_SELECTOR).first
                     map_el.wait_for(state="visible", timeout=30000)
                     map_el.scroll_into_view_if_needed()
@@ -353,7 +337,6 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
                         page.wait_for_timeout(FIRST_LOAD_WAIT_MS)
                     else:
                         page.wait_for_timeout(MAP_RENDER_WAIT_MS)
-
                     map_el.screenshot(path=out_path)
                     print(f"       Saved -> {out_path}")
                 except Exception as e:
@@ -365,108 +348,112 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
 
     print(f"✅ Screenshots saved in {os.path.abspath(output_dir)}")
 
+
+def save_temperature_map(seed, path, scale=8):
+    """PNG of the search rectangle. white=snow, teal=taiga, green=plains/forest,
+    olive=savanna, orange=desert, blue=water, black cross=spawn (0, 0). North is up."""
+    colours = ((245, 245, 255), (60, 130, 120), (110, 180, 80), (190, 170, 60), (235, 130, 40), (50, 90, 190))
+    _LIB.sc_seed(_GEN, seed)
+    _LIB.sc_grid(_GEN, ORIGIN, ORIGIN, STEP, N, 1, _GRID)
+    raw = _GRID[:]
+    zones = [classify(t, h) if c >= C_LAND_MIN else WATER
+             for t, h, c in zip(raw[0::4], raw[1::4], raw[2::4])]
+    spawn = -MIN_XZ // STEP
+    size = N * scale
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        for px in range(size):
+            col, row = px // scale, py // scale
+            dx, dz = abs(px - spawn * scale), abs(py - spawn * scale)
+            cross = (dx <= 1 and dz <= 10) or (dz <= 1 and dx <= 10)
+            rows += bytes((0, 0, 0) if cross else colours[zones[row * N + col]])
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+
+
+def save_sql(ranked):
+    stem = safe_filename(os.path.splitext(os.path.basename(WORDLIST_PATH))[0])
+    path = os.path.join(HERE, f"seeds_{stem}.sql")
+    suffix = 2
+    while os.path.exists(path):
+        path = os.path.join(HERE, f"seeds_{stem}_{suffix}.sql")
+        suffix += 1
+
+    columns = ["rank"] + list(ranked[0]) + ["chunkbase_url"]
+    types = {str: "TEXT", bool: "BOOLEAN", float: "REAL", int: "BIGINT"}
+    with open(path, "w", encoding="utf-8") as f:
+        schema = ["    rank INT"] + [f"    {k} {types[type(v)]}" for k, v in ranked[0].items()]
+        f.write("CREATE TABLE IF NOT EXISTS best_climate_seeds (\n" + ",\n".join(schema + ["    chunkbase_url TEXT"]) + "\n);\n\n")
+        for i, r in enumerate(ranked, 1):
+            values = [i] + list(r.values()) + [chunkbase_url(r["seed"])]
+            sql = ", ".join("'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v) for v in values)
+            f.write(f"INSERT INTO best_climate_seeds ({', '.join(columns)}) VALUES ({sql});\n")
+    return path
+
+
 def main():
-    all_words = load_wordlist(WORDLIST_PATH)
-    missed_words = load_missed_words(MISSED_WORDS_PATH)
+    load_engine()  # fail early with a clear message if the library is missing
+    all_words = load_wordlist()
+    missed_words = load_missed_words()
     words = [w for w in all_words if w not in missed_words]
-    skipped_count = len(all_words) - len(words)
 
     total_cores = mp.cpu_count()
-    reserve_cores = 2 if total_cores > 4 else 1
-    cores = max(1, total_cores - reserve_cores)
-    print(f"Loaded {len(all_words):,} words from '{WORDLIST_PATH}' (skipped {skipped_count:,} previously missed from '{MISSED_WORDS_PATH}').")
-    print(f"Remaining to test: {len(words):,} words.")
+    cores = max(1, total_cores - (2 if total_cores > 4 else 1))
+    print(f"Loaded {len(all_words):,} words (skipped {len(all_words) - len(words):,} previously rejected).")
     print(f"Igniting {cores}/{total_cores} CPU cores at below-normal priority (press Ctrl+C to stop & compile)...\n")
-    
-    BATCH_SIZE = 2000
-    found_seeds = []
-    seen_numeric_seeds = set()
-    interrupted = False
-    word_idx = 0
+
+    found_seeds, seen_numeric_seeds, pending_missed = [], set(), []
     stats = {"checked": 0, "miss": 0, "far": 0, "near": 0}
+    interrupted = False
     start_time = time.perf_counter()
     last_draw = 0.0
-    pending_missed = []
-    
+    word_idx = 0
+
     missed_file = open(MISSED_WORDS_PATH, "a", encoding="utf-8")
     pool = mp.Pool(processes=cores, initializer=init_worker)
     try:
         while len(found_seeds) < TARGET_SEEDS and word_idx < len(words):
-            batch_words = words[word_idx:word_idx + BATCH_SIZE]
-            word_idx += len(batch_words)
-            seeds_to_check = [(w, java_string_hashcode(w)) for w in batch_words]
-            
-            for outcome in pool.imap_unordered(check_seed, seeds_to_check, chunksize=100):
+            batch = words[word_idx:word_idx + 2000]
+            word_idx += len(batch)
+            jobs = [(w, java_string_hashcode(w)) for w in batch]
+
+            for outcome in pool.imap_unordered(check_seed, jobs, chunksize=25):
                 status = outcome[0]
                 stats["checked"] += 1
                 now = time.perf_counter()
-                elapsed = max(now - start_time, 1e-6)
-                rate = stats["checked"] / elapsed
+                rate = stats["checked"] / max(now - start_time, 1e-6)
 
-                if status == "MISS":
-                    _, seed_text, seed, reason, _, _, _ = outcome
-                    stats["miss"] += 1
-                    pending_missed.append(seed_text)
-                    if SHOW_EVERY_WORD_LINE or (now - last_draw >= 0.05):
-                        last_draw = now
-                        bar = make_progress_bar(0.05)
-                        counts_str = (
-                            f"({stats['checked']} chk | {rate:.0f}/s | {stats['miss']} miss | "
-                            f"{stats['far']} far | {stats['near']} near | {len(found_seeds)}/{TARGET_SEEDS} ok)"
-                        )
-                        line = f"[MISS] {bar} {seed_text:<18} | {reason:<15} {counts_str}"
-                        sys.stdout.write(f"\033[K{line}" + ("\n" if SHOW_EVERY_WORD_LINE else "\r"))
-                        sys.stdout.flush()
-
-                elif status == "FAR":
-                    _, seed_text, seed, _, min_dist, _, _ = outcome
-                    stats["far"] += 1
-                    pending_missed.append(seed_text)
-                    if SHOW_EVERY_WORD_LINE or (now - last_draw >= 0.05):
-                        last_draw = now
-                        ratio = 0.65 * (MAX_DESERT_SNOW_DISTANCE / max(min_dist, 1.0))
-                        bar = make_progress_bar(ratio)
-                        extra = int(min_dist - MAX_DESERT_SNOW_DISTANCE)
-                        counts_str = (
-                            f"({stats['checked']} chk | {rate:.0f}/s | {stats['miss']} miss | "
-                            f"{stats['far']} far | {stats['near']} near | {len(found_seeds)}/{TARGET_SEEDS} ok)"
-                        )
-                        line = f"[FAR ] {bar} {seed_text:<18} | d:{int(min_dist):<4} (+{extra:<4}) {counts_str}"
-                        sys.stdout.write(f"\033[K{line}" + ("\n" if SHOW_EVERY_WORD_LINE else "\r"))
-                        sys.stdout.flush()
-
-                elif status == "NEAR":
-                    _, seed_text, seed, _, min_dist, total_villages, unique_count = outcome
-                    stats["near"] += 1
-                    pending_missed.append(seed_text)
-                    vil_score = min(1.0, total_villages / max(1, MIN_TOTAL_VILLAGES))
-                    bio_score = min(1.0, unique_count / max(1, MIN_UNIQUE_VILLAGE_BIOMES))
-                    ratio = 0.70 + 0.25 * ((vil_score + bio_score) / 2.0)
-                    bar = make_progress_bar(ratio)
-                    sys.stdout.write(
-                        f"\033[K[NEAR] {bar} {seed_text:<18} | d:{int(min_dist):<4} "
-                        f"vil:{total_villages}/{MIN_TOTAL_VILLAGES} bio:{unique_count}/{MIN_UNIQUE_VILLAGE_BIOMES}\n"
-                    )
-                    sys.stdout.flush()
-
-                elif status == "MATCH":
-                    result = outcome[1]
-                    seed_text, seed, total_villages, unique_count, min_dist, plus_points, sizes, has_mansion, spawn_in_between = result
-                    
-                    if seed not in seen_numeric_seeds:
-                        seen_numeric_seeds.add(seed)
-                        found_seeds.append(result)
-                        spawn_tag = "[Spawn Between!]" if spawn_in_between else ""
-                        bar = make_progress_bar(1.0)
+                if status == "MATCH":
+                    r = outcome[1]
+                    if r["seed"] not in seen_numeric_seeds:
+                        seen_numeric_seeds.add(r["seed"])
+                        found_seeds.append(r)
                         sys.stdout.write(
-                            f"\033[K[PASS] {bar} {seed_text:<18} | d:{int(min_dist):<4} "
-                            f"vil:{total_villages:<2} bio:{unique_count} bonus:{plus_points} {spawn_tag} "
-                            f"({len(found_seeds)}/{TARGET_SEEDS})\n"
-                        )
+                            f"\033[K[PASS] {make_progress_bar(1.0)} {r['seed_text']:<18} | score:{r['score']:<5} "
+                            f"{r['layout']:<16} vil c/m/h:{r['villages_cold']}/{r['villages_middle']}/{r['villages_hot']} "
+                            f"rare:{r['rare_biomes'] or '-'} ({len(found_seeds)}/{TARGET_SEEDS})\n")
                         sys.stdout.flush()
-                        
                     if len(found_seeds) >= TARGET_SEEDS:
                         break
+                    continue
+
+                _, seed_text, _, reason = outcome
+                stats[status.lower()] += 1
+                pending_missed.append(seed_text)
+                if status == "NEAR" or SHOW_EVERY_WORD_LINE or now - last_draw >= 0.05:
+                    last_draw = now
+                    bar = make_progress_bar({"MISS": 0.05, "FAR": 0.5, "NEAR": 0.85}[status])
+                    end = "\n" if status == "NEAR" or SHOW_EVERY_WORD_LINE else "\r"
+                    sys.stdout.write(
+                        f"\033[K[{status:<4}] {bar} {seed_text:<18} | {reason:<18} "
+                        f"({stats['checked']} chk | {rate:.0f}/s | {len(found_seeds)}/{TARGET_SEEDS} ok){end}")
+                    sys.stdout.flush()
 
                 if len(pending_missed) >= 100:
                     missed_file.write("\n".join(pending_missed) + "\n")
@@ -474,79 +461,38 @@ def main():
                     pending_missed.clear()
     except KeyboardInterrupt:
         interrupted = True
-        print(f"\n\n[!] Ctrl+C received! Stopping workers and compiling {len(found_seeds)} seeds found so far...")
+        print(f"\n\n[!] Ctrl+C received! Compiling {len(found_seeds)} seeds found so far...")
     finally:
         if pending_missed:
             missed_file.write("\n".join(pending_missed) + "\n")
-            missed_file.flush()
-            pending_missed.clear()
         missed_file.close()
         pool.terminate()
         pool.join()
 
-    total_elapsed = max(time.perf_counter() - start_time, 1e-6)
-    print(
-        f"\nSummary: checked {stats['checked']:,} words in {total_elapsed:.1f}s ({stats['checked']/total_elapsed:.1f}/s) | "
-        f"{stats['miss']:,} miss | {stats['far']:,} far | {stats['near']:,} near | {len(found_seeds)} matched.\n"
-        f"Saved newly rejected words to '{MISSED_WORDS_PATH}'."
-    )
+    elapsed = max(time.perf_counter() - start_time, 1e-6)
+    print(f"\nSummary: checked {stats['checked']:,} words in {elapsed:.1f}s ({stats['checked'] / elapsed:.1f}/s) | "
+          f"{stats['miss']:,} miss | {stats['far']:,} far | {stats['near']:,} near | {len(found_seeds)} matched.")
 
     if not found_seeds:
         print("\nNo matching seeds were found. Nothing to save.")
         return
 
-    # === RANKING SYSTEM ===
-    ranked_seeds = sorted(found_seeds, key=lambda x: (x[4], -x[2], -x[5], -x[3]))
+    ranked = sorted(found_seeds, key=lambda r: (-r["score"], r["dist_cold"] + r["dist_hot"]))
+    status = "INTERRUPTED - PARTIAL RESULTS" if interrupted else f"TOP {len(ranked)} SEEDS"
+    print("\n" + "=" * 80 + f"\n🏆 {status} 🏆\n" + "=" * 80)
+    for i, r in enumerate(ranked, 1):
+        print(f"#{i:02d} {r['seed_text']:<20} | {r['score']:<5} | {r['layout']:<16} | {chunkbase_url(r['seed'])}")
+    print("=" * 80)
+    print(f"✅ Data saved to {save_sql(ranked)}")
 
-    status = "INTERRUPTED - PARTIAL RESULTS" if interrupted else f"TOP {len(ranked_seeds)} SEEDS"
-    print("\n\n" + "="*80)
-    print(f"🏆 {status} ({len(ranked_seeds)} FOUND) SAVED TO SQL 🏆")
-    print("="*80)
-    
-    wordlist_stem = safe_filename(os.path.splitext(os.path.basename(WORDLIST_PATH))[0])
-    sql_filename = f"seeds_{wordlist_stem}.sql"
-    suffix = 2
-    while os.path.exists(sql_filename):
-        sql_filename = f"seeds_{wordlist_stem}_{suffix}.sql"
-        suffix += 1
-    with open(sql_filename, "w", encoding="utf-8") as f:
-        f.write("CREATE TABLE IF NOT EXISTS best_seeds (\n")
-        f.write("    rank INT,\n")
-        f.write("    seed_text TEXT,\n")
-        f.write("    seed BIGINT,\n")
-        f.write("    desert_to_snow_dist INT,\n")
-        f.write("    villages INT,\n")
-        f.write("    unique_villages INT,\n")
-        f.write("    bonus_points INT,\n")
-        f.write("    spawn_in_between BOOLEAN,\n")
-        f.write("    has_mansion BOOLEAN,\n")
-        f.write("    desert_area INT,\n")
-        f.write("    snow_area INT,\n")
-        f.write("    swamp_area INT,\n")
-        f.write("    savanna_area INT,\n")
-        f.write("    plains_area INT,\n")
-        f.write("    taiga_area INT,\n")
-        f.write("    mushroom_area INT,\n")
-        f.write("    old_growth_area INT,\n")
-        f.write("    stony_peaks_area INT,\n")
-        f.write("    pale_garden_area INT,\n")
-        f.write("    chunkbase_url TEXT\n")
-        f.write(");\n\n")
+    os.makedirs(TEMP_MAP_DIR, exist_ok=True)
+    for i, r in enumerate(ranked, 1):
+        save_temperature_map(r["seed"], os.path.join(TEMP_MAP_DIR, f"{i:02d}_{safe_filename(r['seed_text'])}.png"))
+    print(f"✅ Temperature maps saved in {TEMP_MAP_DIR}")
 
-        for i, (seed_text, seed, total_villages, unique_count, min_dist, plus_points, sz, has_mansion, spawn_in_between) in enumerate(ranked_seeds, 1):
-            url = f"https://chunkbase.com/apps/seed-map#seed={seed}&platform=bedrock_26_70&dimension=overworld&view=biomes.hillshade&x=-135&z=-56&zoom=0.45"
-            escaped_text = seed_text.replace("'", "''")
-            
-            print(f"#{i:02d} {seed_text:<20} | d: {int(min_dist):<4} | v: {total_villages:<2} | {url}")
-            
-            f.write(f"INSERT INTO best_seeds VALUES ({i}, '{escaped_text}', {seed}, {int(min_dist)}, {total_villages}, {unique_count}, {plus_points}, {spawn_in_between}, {has_mansion}, ")
-            f.write(f"{sz['desert']}, {sz['snow']}, {sz['swamp']}, {sz['savanna']}, {sz['plains']}, {sz['taiga']}, ")
-            f.write(f"{sz['mushroom']}, {sz['old_growth']}, {sz['stony_peaks']}, {sz['pale_garden']}, '{url}');\n")
+    capture_chunkbase_screenshots(ranked)
 
-    print("="*80)
-    print(f"✅ Data successfully saved to {os.path.abspath(sql_filename)}")
-
-    capture_chunkbase_screenshots(ranked_seeds)
 
 if __name__ == "__main__":
+    mp.freeze_support()
     main()
