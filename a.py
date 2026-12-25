@@ -13,7 +13,7 @@ import struct
 # === ADJUSTABLE VARIABLES ===
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET_SEEDS = 30
-WORDLIST_PATH = os.path.join(HERE, "japanese_romaji_words.txt")
+WORDLIST_PATH = os.path.join(HERE, "japanese_animanga_romaji.txt")
 # Separate from the old script's file. DELETE IT after changing any scoring setting.
 MISSED_WORDS_PATH = os.path.join(HERE, "missed_words_climate.txt")
 LIB_PATH = os.path.join(HERE, "seedcore.dll" if os.name == "nt" else "seedcore.so")
@@ -26,14 +26,15 @@ COARSE_STEP = 256                    # quick reject pass
 
 # Climate size and closeness (blocks)
 MIN_PATCH_AREA = 600 * 600           # one connected cold patch AND one hot patch must be this big
-IDEAL_PATCH_AREA = 1200 * 1200       # full size points at this area
+MIN_CORE_CELLS = 50                  # min actual SNOW cells in cold patch & DESERT cells in hot patch
+IDEAL_PATCH_AREA = 2000 * 2000       # full size points at this area
 INSIDE_DIST = 96                     # spawn counts as "inside" a zone within this distance
 NEAR_DIST = 800                      # inside one zone: the other must be this close
 BETWEEN_DIST = 1200                  # between: both zones must be this close
 BETWEEN_MIN_ANGLE = 100              # between: degrees separating the two directions from spawn
 
 MIN_TOTAL_VILLAGES = 2
-MIN_SCORE = 105                      # max possible is 116; lower = more, weaker seeds
+MIN_SCORE = 85                       # recalibrated for stricter RARE_MIN_CELLS & larger IDEAL_PATCH_AREA
 
 # Temperature / humidity bounds (vanilla values x10000)
 T_SNOW_MAX = -4500                   # T0
@@ -49,6 +50,10 @@ SCREENSHOT_DIR = os.path.join(HERE, "screenshots")
 HEADED_BROWSER = True
 FIRST_LOAD_WAIT_MS = 60000     # Wait on first seed so you can toggle Chunkbase icons
 MAP_RENDER_WAIT_MS = 20000     # Extra wait after map container is visible so canvas finishes drawing
+CROP_LEFT = 363                # Pixels to crop from left of each screenshot
+CROP_RIGHT = 347               # Pixels to crop from right of each screenshot
+CROP_TOP = 88                  # Pixels to crop from top of each screenshot
+CROP_BOTTOM = 65               # Pixels to crop from bottom of each screenshot
 CHUNKBASE_PLATFORM = "bedrock_26_70"
 CHUNKBASE_MAP_SELECTOR = (
     r"#main > article > div > div > astro-island > div > "
@@ -63,6 +68,9 @@ SHOW_EVERY_WORD_LINE = False   # False = MISS/FAR update in place; NEAR & MATCH 
 SNOW, TAIGA, PLAINS, SAVANNA, DESERT, WATER = range(6)
 ZONE_NAMES = ("snow", "taiga", "plains", "savanna", "desert")
 COLD, HOT = (SNOW, TAIGA), (SAVANNA, DESERT)
+SHALLOW_OCEAN_BIOMES = {0, 10, 44, 45, 46}
+DEEP_OCEAN_BIOMES = {24, 48, 49, 50}
+OCEAN_BIOMES = SHALLOW_OCEAN_BIOMES | DEEP_OCEAN_BIOMES
 
 N = (MAX_XZ - MIN_XZ + 1) // STEP
 COARSE_N = (MAX_XZ - MIN_XZ + 1) // COARSE_STEP
@@ -75,7 +83,7 @@ RARE_BIOMES = {
     "mushroom": (14, 8), "pale_garden": (186, 6), "cherry": (185, 4), "dappled": (188, 4),
     "dark_forest": (29, 3), "jagged_peaks": (180, 3), "frozen_peaks": (181, 3),
 }
-RARE_MIN_CELLS = 2
+RARE_MIN_CELLS = 12
 
 # village biome id -> (village style, climate group)
 VILLAGE_BIOMES = {
@@ -140,9 +148,12 @@ def patches(zones, wanted):
 
 
 def side_info(found):
-    """(distance from spawn to nearest big patch, that point, largest patch area)"""
-    nearest = min((i for p in found for i in p), key=DISTS.__getitem__)
-    return DISTS[nearest], CENTRES[nearest], max(len(p) for p in found) * STEP * STEP
+    """(distance from spawn to nearest big patch, that point, THAT patch's area)"""
+    nearest_patch, nearest = min(
+        ((p, i) for p in found for i in p),
+        key=lambda pair: DISTS[pair[1]],
+    )
+    return DISTS[nearest], CENTRES[nearest], len(nearest_patch) * STEP * STEP
 
 
 def angle_between(a, b):
@@ -189,14 +200,15 @@ def check_seed(item):
     _LIB.sc_grid(_GEN, ORIGIN, ORIGIN, STEP, N, 1, _GRID)
     raw = _GRID[:]
     temps, hums, conts, biomes = raw[0::4], raw[1::4], raw[2::4], raw[3::4]
-    zones = [classify(t, h) if c >= C_LAND_MIN else WATER for t, h, c in zip(temps, hums, conts)]
+    zones = [WATER if b in OCEAN_BIOMES else classify(t, h) for t, h, b in zip(temps, hums, biomes)]
 
     mid = N // 2
     around_spawn = [zones[r * N + c] for r in range(mid - 4, mid + 4) for c in range(mid - 4, mid + 4)]
     if around_spawn.count(WATER) > len(around_spawn) // 2:
         return ("FAR", seed_text, seed, "ocean spawn")
 
-    cold_patches, hot_patches = patches(zones, COLD), patches(zones, HOT)
+    cold_patches = [p for p in patches(zones, COLD) if sum(1 for i in p if zones[i] == SNOW) >= MIN_CORE_CELLS]
+    hot_patches = [p for p in patches(zones, HOT) if sum(1 for i in p if zones[i] == DESERT) >= MIN_CORE_CELLS]
     if not cold_patches or not hot_patches:
         return ("FAR", seed_text, seed, "patch too small")
     d_cold, p_cold, a_cold = side_info(cold_patches)
@@ -304,7 +316,7 @@ def init_worker():
 
 def chunkbase_url(seed):
     return (f"https://chunkbase.com/apps/seed-map#seed={seed}&platform={CHUNKBASE_PLATFORM}"
-            "&dimension=overworld&view=biomes.hillshade&x=-64&z=-64&zoom=0.45")
+            "&dimension=overworld&view=biomes.hillshade&x=-151&z=-122&zoom=0.184")
 
 
 def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
@@ -338,6 +350,12 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
                     else:
                         page.wait_for_timeout(MAP_RENDER_WAIT_MS)
                     map_el.screenshot(path=out_path)
+                    if CROP_LEFT or CROP_RIGHT or CROP_TOP or CROP_BOTTOM:
+                        from PIL import Image
+                        with Image.open(out_path) as img:
+                            w, h = img.size
+                            if w > CROP_LEFT + CROP_RIGHT and h > CROP_TOP + CROP_BOTTOM:
+                                img.crop((CROP_LEFT, CROP_TOP, w - CROP_RIGHT, h - CROP_BOTTOM)).save(out_path)
                     print(f"       Saved -> {out_path}")
                 except Exception as e:
                     print(f"       [!] Failed for seed '{seed_text}' ({seed}): {e}")
@@ -351,13 +369,25 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
 
 def save_temperature_map(seed, path, scale=8):
     """PNG of the search rectangle. white=snow, teal=taiga, green=plains/forest,
-    olive=savanna, orange=desert, blue=water, black cross=spawn (0, 0). North is up."""
-    colours = ((245, 245, 255), (60, 130, 120), (110, 180, 80), (190, 170, 60), (235, 130, 40), (50, 90, 190))
+    olive=savanna, orange=desert, light blue=ocean, dark blue=deep ocean,
+    purple=mushroom island, black cross=spawn (0, 0). North is up."""
+    colours = ((245, 245, 255), (60, 130, 120), (110, 180, 80), (190, 170, 60), (235, 130, 40), (95, 165, 225))
+    deep_ocean_colour = (30, 65, 155)
+    mushroom_colour = (150, 100, 170)
     _LIB.sc_seed(_GEN, seed)
     _LIB.sc_grid(_GEN, ORIGIN, ORIGIN, STEP, N, 1, _GRID)
     raw = _GRID[:]
-    zones = [classify(t, h) if c >= C_LAND_MIN else WATER
-             for t, h, c in zip(raw[0::4], raw[1::4], raw[2::4])]
+    temps, hums, biomes = raw[0::4], raw[1::4], raw[3::4]
+    cell_colours = []
+    for t, h, b in zip(temps, hums, biomes):
+        if b in DEEP_OCEAN_BIOMES:
+            cell_colours.append(deep_ocean_colour)
+        elif b in SHALLOW_OCEAN_BIOMES:
+            cell_colours.append(colours[WATER])
+        elif b == 14:
+            cell_colours.append(mushroom_colour)
+        else:
+            cell_colours.append(colours[classify(t, h)])
     spawn = -MIN_XZ // STEP
     size = N * scale
     rows = bytearray()
@@ -367,7 +397,7 @@ def save_temperature_map(seed, path, scale=8):
             col, row = px // scale, py // scale
             dx, dz = abs(px - spawn * scale), abs(py - spawn * scale)
             cross = (dx <= 1 and dz <= 10) or (dz <= 1 and dx <= 10)
-            rows += bytes((0, 0, 0) if cross else colours[zones[row * N + col]])
+            rows += bytes((0, 0, 0) if cross else cell_colours[row * N + col])
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))

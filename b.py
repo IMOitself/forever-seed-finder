@@ -32,7 +32,22 @@ def load_all_sql_seeds():
 def main():
     parser = argparse.ArgumentParser(description="Generate temperature maps and/or Chunkbase screenshots for *.sql seeds.")
     parser.add_argument("--temp-only", action="store_true", help="Only generate temperature_maps PNGs (skip screenshots).")
+    parser.add_argument("--crop-only", action="store_true", help="Only crop existing PNGs in screenshots/ and exit.")
     args = parser.parse_args()
+
+    if args.crop_only:
+        from PIL import Image
+        paths = sorted(glob.glob(os.path.join(a.SCREENSHOT_DIR, "*.png")))
+        for path in paths:
+            with Image.open(path) as img:
+                w, h = img.size
+                if w > a.CROP_LEFT + a.CROP_RIGHT and h > a.CROP_TOP + a.CROP_BOTTOM:
+                    img.crop((a.CROP_LEFT, a.CROP_TOP, w - a.CROP_RIGHT, h - a.CROP_BOTTOM)).save(path)
+                    print(f"Cropped -> {path}")
+                else:
+                    print(f"Skipped (too small: {w}x{h}) -> {path}")
+        print(f"✅ Done cropping {len(paths)} PNGs in {a.SCREENSHOT_DIR}")
+        return
 
     seeds = load_all_sql_seeds()
     if not seeds:
