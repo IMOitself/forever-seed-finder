@@ -12,8 +12,20 @@ import struct
 
 # === ADJUSTABLE VARIABLES ===
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_SEEDS = 30
-WORDLIST_PATH = os.path.join(HERE, "japanese_animanga_romaji.txt")
+TARGET_SEEDS = 64
+WORDLIST_PATHS = [
+    os.path.join(HERE, name) for name in (
+        "words.txt",
+        "pokemon_words.txt",
+        "cities_words.txt",
+        "eff_diceware_words.txt",
+        "english_alpha_words.txt",
+        "japanese_romaji_words.txt",
+        "japanese_animanga_romaji.txt",
+        "surnames_words.txt",
+    )
+]
+WORDLIST_PATH = WORDLIST_PATHS       # Tests all wordlists above (never reads c.txt / d.txt)
 # Separate from the old script's file. DELETE IT after changing any scoring setting.
 MISSED_WORDS_PATH = os.path.join(HERE, "missed_words_climate.txt")
 LIB_PATH = os.path.join(HERE, "seedcore.dll" if os.name == "nt" else "seedcore.so")
@@ -33,8 +45,9 @@ NEAR_DIST = 800                      # inside one zone: the other must be this c
 BETWEEN_DIST = 1200                  # between: both zones must be this close
 BETWEEN_MIN_ANGLE = 100              # between: degrees separating the two directions from spawn
 
-MIN_TOTAL_VILLAGES = 2
+MIN_TOTAL_VILLAGES = 3
 MIN_SCORE = 85                       # recalibrated for stricter RARE_MIN_CELLS & larger IDEAL_PATCH_AREA
+MIN_NEAR_SCORE = 75                  # only keep NEAR seeds with score >= this value for maps/screenshots
 
 # Temperature / humidity bounds (vanilla values x10000)
 T_SNOW_MAX = -4500                   # T0
@@ -47,9 +60,10 @@ C_LAND_MIN = -1900                   # continentalness: coast and inland only
 
 TEMP_MAP_DIR = os.path.join(HERE, "temperature_maps")
 SCREENSHOT_DIR = os.path.join(HERE, "screenshots")
+README_PATH = os.path.join(HERE, "README.md")
 HEADED_BROWSER = True
-FIRST_LOAD_WAIT_MS = 60000     # Wait on first seed so you can toggle Chunkbase icons
-MAP_RENDER_WAIT_MS = 20000     # Extra wait after map container is visible so canvas finishes drawing
+FIRST_LOAD_WAIT_MS = 50000     # Wait on first seed so you can toggle Chunkbase icons
+MAP_RENDER_WAIT_MS = 8000     # Extra wait after map container is visible so canvas finishes drawing
 CROP_LEFT = 363                # Pixels to crop from left of each screenshot
 CROP_RIGHT = 347               # Pixels to crop from right of each screenshot
 CROP_TOP = 88                  # Pixels to crop from top of each screenshot
@@ -277,10 +291,18 @@ def java_string_hashcode(s):
 
 
 def load_wordlist(path=WORDLIST_PATH):
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Wordlist '{path}' not found. Keep it in the same folder as a.py.")
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        words = [line.strip() for line in f if line.strip()]
+    paths = [path] if isinstance(path, str) else list(path)
+    seen = set()
+    words = []
+    for p in paths:
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"Wordlist '{p}' not found. Keep it in the same folder as a.py.")
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                w = line.strip()
+                if w and w not in seen:
+                    seen.add(w)
+                    words.append(w)
     random.shuffle(words)
     return words
 
@@ -319,7 +341,43 @@ def chunkbase_url(seed):
             "&dimension=overworld&view=biomes.hillshade&x=-151&z=-122&zoom=0.184")
 
 
-def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
+def _readme_entry(name, temp_rel, shot_rel, heading="#"):
+    return (
+        f"{heading} {name}\n\n"
+        f"| Temperature Map | Screenshot |\n"
+        f"| :---: | :---: |\n"
+        f'| <img src="{temp_rel}" alt="{name} temperature map" width="256"> | <img src="{shot_rel}" alt="{name}" width="214"> |\n'
+    )
+
+
+def update_readme(ranked_seeds, near_seeds=None, readme_path=README_PATH):
+    sections = []
+    for i, r in enumerate(ranked_seeds, 1):
+        name = safe_filename(r["seed_text"])
+        fname = f"{i:02d}_{name}.png"
+        sections.append(_readme_entry(name, f"temperature_maps/{fname}", f"screenshots/{fname}", heading="#"))
+
+    if near_seeds:
+        near_blocks = []
+        for i, r in enumerate(near_seeds, 1):
+            name = safe_filename(r["seed_text"])
+            fname = f"{i:02d}_{name}.png"
+            near_blocks.append(
+                _readme_entry(name, f"temperature_maps/near/{fname}", f"screenshots/near/{fname}", heading="##")
+            )
+        sections.append(
+            f"<details>\n"
+            f"<summary>Near seeds ({len(near_seeds)})</summary>\n\n"
+            + "\n".join(near_blocks)
+            + "\n</details>\n"
+        )
+
+    with open(readme_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(sections))
+    print(f"✅ Updated {readme_path}")
+
+
+def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR, near_seeds=None, readme_path=README_PATH):
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -328,23 +386,31 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
         return
 
     os.makedirs(output_dir, exist_ok=True)
-    print(f"\n📸 Capturing {len(ranked_seeds)} Chunkbase screenshots into '{output_dir}/'...")
+    near_list = near_seeds or []
+    jobs = [(i, r, output_dir, "") for i, r in enumerate(ranked_seeds, 1)]
+    if near_list:
+        near_dir = os.path.join(output_dir, "near")
+        os.makedirs(near_dir, exist_ok=True)
+        jobs += [(i, r, near_dir, "[NEAR] ") for i, r in enumerate(near_list, 1)]
+
+    total_jobs = len(jobs)
+    print(f"\n📸 Capturing {total_jobs} Chunkbase screenshots ({len(ranked_seeds)} matched, {len(near_list)} near) into '{output_dir}/'...")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not HEADED_BROWSER)
         page = browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
         try:
-            for i, result in enumerate(ranked_seeds, 1):
+            for step, (i, result, target_dir, tag) in enumerate(jobs, 1):
                 seed_text, seed = result["seed_text"], result["seed"]
                 url = chunkbase_url(seed)
-                out_path = os.path.join(output_dir, f"{i:02d}_{safe_filename(seed_text)}.png")
+                out_path = os.path.join(target_dir, f"{i:02d}_{safe_filename(seed_text)}.png")
                 try:
-                    print(f"  [{i:02d}/{len(ranked_seeds)}] {seed_text} ({seed}) -> {url}")
+                    print(f"  [{step:02d}/{total_jobs}] {tag}{seed_text} ({seed}) -> {url}")
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
                     map_el = page.locator(CHUNKBASE_MAP_SELECTOR).first
                     map_el.wait_for(state="visible", timeout=30000)
                     map_el.scroll_into_view_if_needed()
-                    if i == 1:
+                    if step == 1:
                         print(f"       First load: waiting {FIRST_LOAD_WAIT_MS // 1000}s so you can click icons/features...")
                         page.wait_for_timeout(FIRST_LOAD_WAIT_MS)
                     else:
@@ -365,6 +431,8 @@ def capture_chunkbase_screenshots(ranked_seeds, output_dir=SCREENSHOT_DIR):
             browser.close()
 
     print(f"✅ Screenshots saved in {os.path.abspath(output_dir)}")
+    if readme_path:
+        update_readme(ranked_seeds, near_list, readme_path)
 
 
 def save_temperature_map(seed, path, scale=8):
@@ -408,7 +476,8 @@ def save_temperature_map(seed, path, scale=8):
 
 
 def save_sql(ranked):
-    stem = safe_filename(os.path.splitext(os.path.basename(WORDLIST_PATH))[0])
+    stem = (safe_filename(os.path.splitext(os.path.basename(WORDLIST_PATH))[0])
+            if isinstance(WORDLIST_PATH, str) else "all_wordlists")
     path = os.path.join(HERE, f"seeds_{stem}.sql")
     suffix = 2
     while os.path.exists(path):
@@ -438,7 +507,8 @@ def main():
     print(f"Loaded {len(all_words):,} words (skipped {len(all_words) - len(words):,} previously rejected).")
     print(f"Igniting {cores}/{total_cores} CPU cores at below-normal priority (press Ctrl+C to stop & compile)...\n")
 
-    found_seeds, seen_numeric_seeds, pending_missed = [], set(), []
+    found_seeds, near_seeds, seen_numeric_seeds, pending_missed = [], [], set(), []
+    seen_near_seeds = set()
     stats = {"checked": 0, "miss": 0, "far": 0, "near": 0}
     interrupted = False
     start_time = time.perf_counter()
@@ -473,9 +543,13 @@ def main():
                         break
                     continue
 
-                _, seed_text, _, reason = outcome
+                _, seed_text, seed_num, reason = outcome
                 stats[status.lower()] += 1
                 pending_missed.append(seed_text)
+                if status == "NEAR" and seed_num not in seen_near_seeds:
+                    if reason.startswith("score ") and float(reason.split()[1]) >= MIN_NEAR_SCORE:
+                        seen_near_seeds.add(seed_num)
+                        near_seeds.append({"seed_text": seed_text, "seed": seed_num, "reason": reason})
                 if status == "NEAR" or SHOW_EVERY_WORD_LINE or now - last_draw >= 0.05:
                     last_draw = now
                     bar = make_progress_bar({"MISS": 0.05, "FAR": 0.5, "NEAR": 0.85}[status])
@@ -518,9 +592,14 @@ def main():
     os.makedirs(TEMP_MAP_DIR, exist_ok=True)
     for i, r in enumerate(ranked, 1):
         save_temperature_map(r["seed"], os.path.join(TEMP_MAP_DIR, f"{i:02d}_{safe_filename(r['seed_text'])}.png"))
+    if near_seeds:
+        near_temp_dir = os.path.join(TEMP_MAP_DIR, "near")
+        os.makedirs(near_temp_dir, exist_ok=True)
+        for i, r in enumerate(near_seeds, 1):
+            save_temperature_map(r["seed"], os.path.join(near_temp_dir, f"{i:02d}_{safe_filename(r['seed_text'])}.png"))
     print(f"✅ Temperature maps saved in {TEMP_MAP_DIR}")
 
-    capture_chunkbase_screenshots(ranked)
+    capture_chunkbase_screenshots(ranked, near_seeds=near_seeds)
 
 
 if __name__ == "__main__":
