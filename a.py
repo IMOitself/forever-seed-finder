@@ -26,8 +26,8 @@ WORDLIST_PATHS = [
     )
 ]
 WORDLIST_PATH = WORDLIST_PATHS       # Tests all wordlists above (never reads c.txt / d.txt)
-# Separate from the old script's file. DELETE IT after changing any scoring setting.
-MISSED_WORDS_PATH = os.path.join(HERE, "missed_words_climate.txt")
+# Separate from the older scripts' files. DELETE IT after changing any scoring setting.
+MISSED_WORDS_PATH = os.path.join(HERE, "missed_words_snow_desert.txt")
 LIB_PATH = os.path.join(HERE, "seedcore.dll" if os.name == "nt" else "seedcore.so")
 PLATFORM = "bedrock"                 # "bedrock" or "java" (only changes village/mansion positions)
 
@@ -36,18 +36,23 @@ MIN_XZ, MAX_XZ = -2112, 1983
 STEP = 64                            # 64 x 64 samples
 COARSE_STEP = 256                    # quick reject pass
 
-# Climate size and closeness (blocks)
-MIN_PATCH_AREA = 600 * 600           # one connected cold patch AND one hot patch must be this big
-MIN_CORE_CELLS = 50                  # min actual SNOW cells in cold patch & DESERT cells in hot patch
-IDEAL_PATCH_AREA = 2000 * 2000       # full size points at this area
+# Snow and desert (blocks)
+MIN_PATCH_AREA = 900 * 900           # minimum size of the snow area AND the desert area (bigger scores nothing extra)
+MIN_DESERT_CELLS = 50                # the hot area needs this many samples of the real desert biome (not badlands)
 INSIDE_DIST = 96                     # spawn counts as "inside" a zone within this distance
 NEAR_DIST = 800                      # inside one zone: the other must be this close
-BETWEEN_DIST = 1200                  # between: both zones must be this close
+BETWEEN_DIST = 1400                  # between: both zones must be this close
 BETWEEN_MIN_ANGLE = 100              # between: degrees separating the two directions from spawn
 
-MIN_TOTAL_VILLAGES = 3
-MIN_SCORE = 85                       # recalibrated for stricter RARE_MIN_CELLS & larger IDEAL_PATCH_AREA
-MIN_NEAR_SCORE = 75                  # only keep NEAR seeds with score >= this value for maps/screenshots
+# Score = 0..100 for how close snow and desert are, plus the two bonuses
+BONUS_DIST = 1500                    # a mansion / mushroom island counts if this close to spawn
+MANSION_BONUS = 10
+MUSHROOM_BONUS = 10
+MUSHROOM_MIN_CELLS = 4
+
+MIN_TOTAL_VILLAGES = 3               # anywhere in the rectangle, not near spawn. 0 turns this off
+MIN_SCORE = 45
+MIN_NEAR_SCORE = 35                  # only keep NEAR seeds with score >= this value for maps/screenshots
 
 # Temperature / humidity bounds (vanilla values x10000)
 T_SNOW_MAX = -4500                   # T0
@@ -92,26 +97,18 @@ ORIGIN = MIN_XZ + STEP // 2
 CENTRES = tuple((ORIGIN + (i % N) * STEP, ORIGIN + (i // N) * STEP) for i in range(N * N))
 DISTS = tuple(math.hypot(x, z) for x, z in CENTRES)
 
-# name: (biome id, points). A biome needs RARE_MIN_CELLS samples to count.
-RARE_BIOMES = {
-    "mushroom": (14, 8), "pale_garden": (186, 6), "cherry": (185, 4), "dappled": (188, 4),
-    "dark_forest": (29, 3), "jagged_peaks": (180, 3), "frozen_peaks": (181, 3),
-}
-RARE_MIN_CELLS = 12
+MUSHROOM_BIOME, DESERT_BIOME = 14, 2
+MANSION_BIOMES = {29, 186}           # dark forest, pale garden
+MANSION_CHECK = 32                   # Bedrock: every biome this far around the mansion must be one of those
 
-# village biome id -> (village style, climate group)
-VILLAGE_BIOMES = {
-    1: ("plains", "middle"), 129: ("plains", "middle"), 177: ("plains", "middle"),
-    2: ("desert", "hot"), 35: ("savanna", "hot"),
-    5: ("taiga", "cold"), 12: ("snowy", "cold"), 30: ("snowy", "cold"),
-}
+VILLAGE_BIOME_IDS = {1, 129, 177, 2, 35, 5, 12, 30}
 
-_LIB = _GEN = _GRID = _COARSE = _STRUCT = None
+_LIB = _GEN = _GRID = _COARSE = _STRUCT = _AREA = None
 
 
 def load_engine():
     """Load the C library once per process."""
-    global _LIB, _GEN, _GRID, _COARSE, _STRUCT
+    global _LIB, _GEN, _GRID, _COARSE, _STRUCT, _AREA
     if not os.path.exists(LIB_PATH):
         raise FileNotFoundError(f"'{LIB_PATH}' not found. Keep it in the same folder as a.py.")
     lib = ctypes.CDLL(LIB_PATH)
@@ -126,6 +123,7 @@ def load_engine():
     _GRID = (ctypes.c_int32 * (4 * N * N))()
     _COARSE = (ctypes.c_int32 * (4 * COARSE_N * COARSE_N))()
     _STRUCT = (ctypes.c_int32 * 600)()
+    _AREA = (ctypes.c_int32 * (4 * (MANSION_CHECK // 2 + 1) ** 2))()
 
 
 def classify(t, h):
@@ -161,13 +159,25 @@ def patches(zones, wanted):
     return found
 
 
-def side_info(found):
-    """(distance from spawn to nearest big patch, that point, THAT patch's area)"""
-    nearest_patch, nearest = min(
-        ((p, i) for p in found for i in p),
-        key=lambda pair: DISTS[pair[1]],
-    )
-    return DISTS[nearest], CENTRES[nearest], len(nearest_patch) * STEP * STEP
+def nearest_point(cells):
+    """(distance from spawn, point) of the closest cell."""
+    i = min(cells, key=DISTS.__getitem__)
+    return DISTS[i], CENTRES[i]
+
+
+def mansions(seed, bedrock):
+    """Mansion positions. The C library only checks the centre biome, so re-check the area here."""
+    count = _LIB.sc_structures(_GEN, seed, 1, bedrock, MIN_XZ, MIN_XZ, MAX_XZ, MAX_XZ, _STRUCT, 50)
+    found = [(_STRUCT[3 * k], _STRUCT[3 * k + 1]) for k in range(count)]
+    if not bedrock:
+        return found
+    side = MANSION_CHECK // 2 + 1        # one sample every 4 blocks
+    real = []
+    for x, z in found:
+        _LIB.sc_grid(_GEN, x - MANSION_CHECK, z - MANSION_CHECK, 4, side, 1, _AREA)
+        if all(b in MANSION_BIOMES for b in _AREA[:][3::4]):
+            real.append((x, z))
+    return real
 
 
 def angle_between(a, b):
@@ -204,10 +214,9 @@ def check_seed(item):
                  COARSE_STEP, COARSE_N, 0, _COARSE)
     raw = _COARSE[:]
     seen = {classify(raw[i], raw[i + 1]) for i in range(0, len(raw), 4) if raw[i + 2] >= C_LAND_MIN}
-    has_cold = not seen.isdisjoint(COLD)
-    has_hot = not seen.isdisjoint(HOT)
-    if not (has_cold and has_hot):
-        reason = "no cold/hot" if not (has_cold or has_hot) else ("no hot" if has_cold else "no cold")
+    has_snow, has_desert = SNOW in seen, DESERT in seen
+    if not (has_snow and has_desert):
+        reason = "no snow/desert" if not (has_snow or has_desert) else ("no desert" if has_snow else "no snow")
         return ("MISS", seed_text, seed, reason)
 
     # PHASE 1: full map, patch sizes and spawn layout
@@ -221,52 +230,43 @@ def check_seed(item):
     if around_spawn.count(WATER) > len(around_spawn) // 2:
         return ("FAR", seed_text, seed, "ocean spawn")
 
-    cold_patches = [p for p in patches(zones, COLD) if sum(1 for i in p if zones[i] == SNOW) >= MIN_CORE_CELLS]
-    hot_patches = [p for p in patches(zones, HOT) if sum(1 for i in p if zones[i] == DESERT) >= MIN_CORE_CELLS]
-    if not cold_patches or not hot_patches:
-        return ("FAR", seed_text, seed, "patch too small")
-    d_cold, p_cold, a_cold = side_info(cold_patches)
-    d_hot, p_hot, a_hot = side_info(hot_patches)
-    layout, angle = spawn_layout(d_cold, p_cold, d_hot, p_hot)
+    snow = [i for p in patches(zones, (SNOW,)) for i in p]
+    desert = [i for p in patches(zones, (DESERT,))
+              if sum(1 for i in p if biomes[i] == DESERT_BIOME) >= MIN_DESERT_CELLS
+              for i in p if biomes[i] == DESERT_BIOME]
+    if not snow or not desert:
+        return ("FAR", seed_text, seed, "no big snow" if not snow else "no big desert")
+    d_snow, p_snow = nearest_point(snow)
+    d_desert, p_desert = nearest_point(desert)
+    layout, angle = spawn_layout(d_snow, p_snow, d_desert, p_desert)
     if layout is None:
-        return ("FAR", seed_text, seed, f"cold {int(d_cold)} hot {int(d_hot)}")
+        return ("FAR", seed_text, seed, f"snow {int(d_snow)} des {int(d_desert)}")
 
     # PHASE 2: villages
     bedrock = 1 if PLATFORM == "bedrock" else 0
     count = _LIB.sc_structures(_GEN, seed, 0, bedrock, MIN_XZ, MIN_XZ, MAX_XZ, MAX_XZ, _STRUCT, 200)
-    groups = {"cold": 0, "middle": 0, "hot": 0}
-    styles = set()
-    for k in range(count):
-        info = VILLAGE_BIOMES.get(_STRUCT[3 * k + 2])
-        if info:
-            styles.add(info[0])
-            groups[info[1]] += 1
-    total = sum(groups.values())
+    total = sum(1 for k in range(count) if _STRUCT[3 * k + 2] in VILLAGE_BIOME_IDS)
     if total < MIN_TOTAL_VILLAGES:
         return ("NEAR", seed_text, seed, f"villages {total}")
 
     # === SCORE ===
-    closeness = clamp01((2600 - (d_cold + d_hot)) / 2000)
-    layout_pts = 20 + 20 * closeness                                      # max 40
-    if layout == "between":
-        layout_pts *= 0.7 + 0.3 * clamp01((angle - BETWEEN_MIN_ANGLE) / 60)
-    size_pts = 10 * min(1, a_cold / IDEAL_PATCH_AREA) + 10 * min(1, a_hot / IDEAL_PATCH_AREA)  # max 20
-    village_pts = (5 * sum(1 for v in groups.values() if v)               # max 15
-                   + 1.5 * len(styles)                                    # max 7.5
-                   + 0.25 * min(total, 10))                               # max 2.5
-    rare = [name for name, (bid, _) in RARE_BIOMES.items() if biomes.count(bid) >= RARE_MIN_CELLS]
-    rare_pts = sum(RARE_BIOMES[name][1] for name in rare)                 # max 31
-    score = round(layout_pts + size_pts + village_pts + rare_pts, 1)
+    close_pts = 100 * clamp01(1 - (d_snow + d_desert) / (2 * BETWEEN_DIST))
+    mansion_dist = min((int(math.hypot(x, z)) for x, z in mansions(seed, bedrock)), default=-1)
+    mush = [DISTS[i] for i, b in enumerate(biomes) if b == MUSHROOM_BIOME]
+    mushroom_dist = int(min(mush)) if len(mush) >= MUSHROOM_MIN_CELLS else -1
+    score = close_pts
+    if 0 <= mansion_dist <= BONUS_DIST:
+        score += MANSION_BONUS
+    if 0 <= mushroom_dist <= BONUS_DIST:
+        score += MUSHROOM_BONUS
+    score = round(score, 1)
     if score < MIN_SCORE:
         return ("NEAR", seed_text, seed, f"score {score}")
 
-    mansion = _LIB.sc_structures(_GEN, seed, 1, bedrock, MIN_XZ, MIN_XZ, MAX_XZ, MAX_XZ, _STRUCT, 1) > 0
     result = {
         "seed_text": seed_text, "seed": seed, "score": score, "layout": layout,
-        "dist_cold": int(d_cold), "dist_hot": int(d_hot), "cold_area": a_cold, "hot_area": a_hot,
-        "villages": total, "villages_cold": groups["cold"], "villages_middle": groups["middle"],
-        "villages_hot": groups["hot"], "village_types": ",".join(sorted(styles)),
-        "rare_biomes": ",".join(rare), "has_mansion": mansion,
+        "dist_snow": int(d_snow), "dist_desert": int(d_desert),
+        "mansion_dist": mansion_dist, "mushroom_dist": mushroom_dist, "villages": total,
     }
     for z, name in enumerate(ZONE_NAMES):
         result[f"{name}_area"] = zones.count(z) * STEP * STEP
@@ -488,11 +488,11 @@ def save_sql(ranked):
     types = {str: "TEXT", bool: "BOOLEAN", float: "REAL", int: "BIGINT"}
     with open(path, "w", encoding="utf-8") as f:
         schema = ["    rank INT"] + [f"    {k} {types[type(v)]}" for k, v in ranked[0].items()]
-        f.write("CREATE TABLE IF NOT EXISTS best_climate_seeds (\n" + ",\n".join(schema + ["    chunkbase_url TEXT"]) + "\n);\n\n")
+        f.write("CREATE TABLE IF NOT EXISTS best_snow_desert_seeds (\n" + ",\n".join(schema + ["    chunkbase_url TEXT"]) + "\n);\n\n")
         for i, r in enumerate(ranked, 1):
             values = [i] + list(r.values()) + [chunkbase_url(r["seed"])]
             sql = ", ".join("'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v) for v in values)
-            f.write(f"INSERT INTO best_climate_seeds ({', '.join(columns)}) VALUES ({sql});\n")
+            f.write(f"INSERT INTO best_snow_desert_seeds ({', '.join(columns)}) VALUES ({sql});\n")
     return path
 
 
@@ -536,8 +536,8 @@ def main():
                         found_seeds.append(r)
                         sys.stdout.write(
                             f"\033[K[PASS] {make_progress_bar(1.0)} {r['seed_text']:<18} | score:{r['score']:<5} "
-                            f"{r['layout']:<16} vil c/m/h:{r['villages_cold']}/{r['villages_middle']}/{r['villages_hot']} "
-                            f"rare:{r['rare_biomes'] or '-'} ({len(found_seeds)}/{TARGET_SEEDS})\n")
+                            f"{r['layout']:<16} snow:{r['dist_snow']} desert:{r['dist_desert']} "
+                            f"mansion:{r['mansion_dist']} mushroom:{r['mushroom_dist']} ({len(found_seeds)}/{TARGET_SEEDS})\n")
                         sys.stdout.flush()
                     if len(found_seeds) >= TARGET_SEEDS:
                         break
@@ -581,7 +581,7 @@ def main():
         print("\nNo matching seeds were found. Nothing to save.")
         return
 
-    ranked = sorted(found_seeds, key=lambda r: (-r["score"], r["dist_cold"] + r["dist_hot"]))
+    ranked = sorted(found_seeds, key=lambda r: (-r["score"], r["dist_snow"] + r["dist_desert"]))
     status = "INTERRUPTED - PARTIAL RESULTS" if interrupted else f"TOP {len(ranked)} SEEDS"
     print("\n" + "=" * 80 + f"\n🏆 {status} 🏆\n" + "=" * 80)
     for i, r in enumerate(ranked, 1):
